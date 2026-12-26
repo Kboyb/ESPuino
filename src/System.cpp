@@ -18,6 +18,7 @@
 #include "Web.h"
 #include "Wlan.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -49,6 +50,55 @@ void System_SleepHandler(void);
 void System_DeepSleepManager(void);
 void System_RebootHandler(void);
 
+// ── Loop supervisor ───────────────────────────────────────────────────────
+// Nothing watches the loop task: it isn't subscribed to the task watchdog (its 5 s would be too short
+// for e.g. building the playlist of a big folder), and the idle task of its core isn't checked either.
+// But buttons, RFID lookup, sleep timer, restart and deep-sleep all run in loop(). If it blocks for
+// good, the box stays powered but doesn't react to anything any more and never goes to sleep, so it
+// drains the battery. The supervisor turns that into a restart: loop() reports a heartbeat on every
+// pass, a timer restarts the box when the last one is too old.
+static constexpr uint32_t System_LoopSupervisorTimeoutMs = 120000u; // far beyond the slowest regular loop pass
+static constexpr uint32_t System_LoopSupervisorIntervalMs = 5000u;
+static constexpr uint32_t System_LoopSupervisorMagic = 0x4C6F6F70u;
+static std::atomic<uint32_t> System_LoopHeartbeatTimestamp {0u};
+static esp_timer_handle_t System_LoopSupervisorTimer = nullptr;
+// survives the restart (not a power-cycle), so the next boot can report what happened
+RTC_NOINIT_ATTR static uint32_t System_LoopSupervisorMarker;
+
+// Runs in the esp_timer task, so it still gets CPU time when the loop task is stuck
+static void System_LoopSupervisorCallback(void *) {
+	// Read the heartbeat first: if loop() (other core) updated it after millis() was read, the difference
+	// would wrap around and restart a healthy box.
+	const uint32_t lastHeartbeat = System_LoopHeartbeatTimestamp.load();
+	const uint32_t stuckMs = millis() - lastHeartbeat;
+	if (stuckMs < System_LoopSupervisorTimeoutMs) {
+		return;
+	}
+	System_LoopSupervisorMarker = System_LoopSupervisorMagic;
+	Log_Printf(LOGLEVEL_ERROR, "Main loop is stuck for %u s, restarting..", (unsigned) (stuckMs / 1000u));
+	Serial.flush();
+	esp_restart();
+}
+
+void System_LoopHeartbeat(void) {
+	System_LoopHeartbeatTimestamp = millis();
+}
+
+// Started with the first pass of loop(): setup() may take long (e.g. while it waits for the SD card)
+static void System_LoopSupervisorStart(void) {
+	const esp_timer_create_args_t timerArgs = {
+		.callback = &System_LoopSupervisorCallback,
+		.arg = nullptr,
+		.dispatch_method = ESP_TIMER_TASK,
+		.name = "loopSupervisor",
+		.skip_unhandled_events = true,
+	};
+	if ((esp_timer_create(&timerArgs, &System_LoopSupervisorTimer) != ESP_OK)
+		|| (esp_timer_start_periodic(System_LoopSupervisorTimer, System_LoopSupervisorIntervalMs * 1000ull) != ESP_OK)) {
+		Log_Println("Failed to start the loop supervisor", LOGLEVEL_ERROR);
+	}
+}
+
 // Init only NVS required for LPCD
 void System_Init_Rfid_Prefs(void) {
 	if (!gPrefsRfid.begin(prefsRfidNamespace)) {
@@ -57,6 +107,21 @@ void System_Init_Rfid_Prefs(void) {
 		Log_Println("Failed to open NVS namespace 'rfidTags'", LOGLEVEL_ERROR);
 	}
 }
+
+// Spotify mode is never written to NVS. It survives only a software restart, via RTC memory that keeps
+// its content across esp_restart() but not across power-off or deep sleep.
+static constexpr uint32_t SpotifyModeMagic = 0x5370F11Eu;
+static constexpr uint32_t ModeSwitchGuardMagic = 0x6D0DE5A1u;
+static constexpr uint32_t ModeSwitchGuardMs = 15000u;
+RTC_NOINIT_ATTR static uint32_t System_SpotifyModeRequest;
+RTC_NOINIT_ATTR static uint32_t System_ModeSwitchGuardRequest;
+static bool System_ModeSwitchGuard = false;
+// Spotify card in normal mode: the album/playlist to start after the restart into Spotify mode
+static constexpr uint32_t SpotifyCardMagic = 0x5A1B0C4Du;
+static constexpr size_t SpotifyCardSize = 48; // "spotify:playlist:" + 22 chars + terminator = 40
+RTC_NOINIT_ATTR static uint32_t System_SpotifyCardRequest;
+[[maybe_unused]] RTC_NOINIT_ATTR static char System_SpotifyCardRtc[SpotifyCardSize]; // used in Spotify builds only
+static char System_SpotifyStartCard[SpotifyCardSize] = "";
 
 void System_Init(void) {
 	srand(esp_random());
@@ -76,9 +141,70 @@ void System_Init(void) {
 	}
 
 	System_OperationMode = gPrefsSettings.getUChar("operationMode", OPMODE_NORMAL);
+
+	if (System_LoopSupervisorMarker == System_LoopSupervisorMagic) {
+		Log_Println("The previous run was restarted because the main loop was stuck", LOGLEVEL_ERROR);
+	}
+	System_LoopSupervisorMarker = 0u;
+
+	const bool softwareReset = (esp_reset_reason() == ESP_RST_SW);
+#ifdef SPOTIFY_ENABLE
+	if (softwareReset && System_SpotifyModeRequest == SpotifyModeMagic && System_OperationMode == OPMODE_NORMAL) {
+		System_OperationMode = OPMODE_SPOTIFY;
+		Log_Println("Operation mode: Spotify Connect", LOGLEVEL_NOTICE);
+		if (System_SpotifyCardRequest == SpotifyCardMagic && memchr(System_SpotifyCardRtc, '\0', SpotifyCardSize)) {
+			strncpy(System_SpotifyStartCard, System_SpotifyCardRtc, SpotifyCardSize - 1);
+			System_SpotifyStartCard[SpotifyCardSize - 1] = '\0';
+		}
+	}
+#endif
+	System_ModeSwitchGuard = softwareReset && (System_ModeSwitchGuardRequest == ModeSwitchGuardMagic);
+	System_SpotifyModeRequest = 0;
+	System_ModeSwitchGuardRequest = 0;
+	System_SpotifyCardRequest = 0;
+}
+
+void System_RestartKeepingSpotifyMode(void) {
+	// Called from cspot's tasks. If ESPuino is already shutting down (mode switch, restart, sleep), its
+	// request wins: wait for it here, the callers don't expect this function to return.
+	while (System_IsRestartOrSleepPending()) {
+		vTaskDelay(pdMS_TO_TICKS(1000));
+	}
+	System_SpotifyModeRequest = SpotifyModeMagic;
+	esp_restart();
+}
+
+bool System_RestartIntoSpotifyWithCard(const char *cardUri) {
+#ifdef SPOTIFY_ENABLE
+	if (!cardUri || strlen(cardUri) >= SpotifyCardSize || System_OperationMode != OPMODE_NORMAL || System_GetOperationModeFromNvs() != OPMODE_NORMAL) {
+		return false;
+	}
+	strncpy(System_SpotifyCardRtc, cardUri, SpotifyCardSize - 1);
+	System_SpotifyCardRtc[SpotifyCardSize - 1] = '\0';
+	System_SpotifyCardRequest = SpotifyCardMagic;
+	System_SpotifyModeRequest = SpotifyModeMagic;
+	System_ModeSwitchGuardRequest = ModeSwitchGuardMagic;
+	Log_Println(restartAfterOperationModeChange, LOGLEVEL_INFO);
+	System_Restart();
+	return true;
+#else
+	return false;
+#endif
+}
+
+const char *System_GetSpotifyStartCard(void) {
+	return System_SpotifyStartCard;
+}
+
+bool System_IsModeSwitchCardGuardActive(void) {
+	return System_ModeSwitchGuard && millis() < ModeSwitchGuardMs;
 }
 
 void System_Cyclic(void) {
+	System_LoopHeartbeat();
+	if (System_LoopSupervisorTimer == nullptr) {
+		System_LoopSupervisorStart();
+	}
 	System_SleepHandler();
 	System_DeepSleepManager();
 	System_RebootHandler();
@@ -198,15 +324,37 @@ void System_IndicateOk(void) {
 	Led_Indicate(LedIndicatorType::Ok);
 }
 
-// Writes to NVS, if bluetooth or "normal" mode is desired
-void System_SetOperationMode(uint8_t opMode) {
+// Writes to NVS, if bluetooth or "normal" mode is desired. A changed mode takes effect with a restart,
+// which is done by the main loop like any other one: an immediate ESP.restart() skipped the shutdown
+// (play position, MQTT, SD card) and, called from the web server, never answered the request.
+// Returns true if that restart is pending; the caller shouldn't start anything else then.
+bool System_SetOperationMode(uint8_t opMode) {
+	// Spotify mode lives in RTC memory only (see System_Init), NVS keeps "normal"
+	if (opMode == OPMODE_SPOTIFY || System_OperationMode == OPMODE_SPOTIFY) {
+		if (opMode == System_OperationMode) {
+			return false;
+		}
+		if (opMode == OPMODE_SPOTIFY && System_GetOperationModeFromNvs() != OPMODE_NORMAL) {
+			return false; // only from normal mode
+		}
+		System_SpotifyModeRequest = (opMode == OPMODE_SPOTIFY) ? SpotifyModeMagic : 0;
+		System_ModeSwitchGuardRequest = ModeSwitchGuardMagic;
+		if (opMode != OPMODE_SPOTIFY && opMode != OPMODE_NORMAL) {
+			gPrefsSettings.putUChar("operationMode", opMode);
+		}
+		Log_Println(restartAfterOperationModeChange, LOGLEVEL_INFO);
+		System_Restart();
+		return true;
+	}
 	uint8_t currentOperationMode = gPrefsSettings.getUChar("operationMode", OPMODE_NORMAL);
 	if (currentOperationMode != opMode) {
 		if (gPrefsSettings.putUChar("operationMode", opMode)) {
 			Log_Println(restartAfterOperationModeChange, LOGLEVEL_INFO);
-			ESP.restart();
+			System_Restart();
+			return true;
 		}
 	}
+	return false;
 }
 
 bool System_IsWebControlAllowed(void) {
@@ -330,7 +478,9 @@ void System_PauseTasksDuringUpload(bool pause) {
 		Rfid_TaskPause();
 		Led_TaskPause();
 		Wlan_SetPowerSave(false); // full WiFi power for max upload throughput (restored below when done)
+		Bluetooth_RequestWifiPriority(true);
 	} else {
+		Bluetooth_RequestWifiPriority(false);
 		Wlan_SetPowerSave(true); // restore power-save to keep idle power low (esp. on battery)
 		Led_TaskResume();
 		Rfid_TaskResume();
