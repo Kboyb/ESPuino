@@ -198,18 +198,24 @@ void Spotify_ApplyVolume(uint8_t volume) {
 
 #else // SPOTIFY_ENABLE
 
-void Spotify_Init(void) { }
-void Spotify_Cyclic(void) { }
+void Spotify_Init(void) {
+}
+void Spotify_Cyclic(void) {
+}
 bool Spotify_IsPlaying(void) {
 	return false;
 }
 bool Spotify_GetTrackProgress(double &) {
 	return false;
 }
-void Spotify_PlayPause(void) { }
-void Spotify_Next(void) { }
-void Spotify_Previous(void) { }
-void Spotify_ApplyVolume(uint8_t) { }
+void Spotify_PlayPause(void) {
+}
+void Spotify_Next(void) {
+}
+void Spotify_Previous(void) {
+}
+void Spotify_ApplyVolume(uint8_t) {
+}
 void Spotify_PlayCard(const char *) {
 	Log_Println("Spotify card, but this firmware has no Spotify support", LOGLEVEL_ERROR);
 	System_IndicateError();
