@@ -2,6 +2,9 @@
 
 ## DEV-branch
 
+* 26.12.2026: Spotify Connect (this fork only): built into the environments `lolin_d32_pro_sdmmc_pe`, `lolin_d32_pro` and `complete`, the separate environment `lolin_d32_pro_sdmmc_pe_spotify` is gone. See [Spotify Connect](README.md#spotify-connect).
+* 25.12.2026: WiFi: new setting "WiFi power saving" (default on). Switch it off if the webinterface is sluggish or unreachable at times; costs more power while WiFi is on (forum #5179).
+* 25.12.2026: PN5180: ISO-15693 cards could come back as "phantom card" long after they were removed, which restarted the last playlist. Short or garbled responses are now discarded, and a new ISO-15693 card is only accepted after a second, matching read (forum #5179).
 * 29.11.2026: Hardware: the KiCad and JLCPCB files of the mini4L, the headphone PCB and the rotary encoder baseplate are now published under [Hardware](Hardware) as well. The mini4L JLCPCB files haven't been checked again, see the README there.
 
 ## Version 3.3 (29.11.2026)

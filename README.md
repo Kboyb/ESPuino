@@ -1,5 +1,13 @@
 # ESPuino - RFID-controlled Audio Player based on ESP32 with I2S-DAC Support
 
+> :green_circle: **This is a fork of [biologist79/ESPuino](https://github.com/biologist79/ESPuino) with built-in
+> Spotify Connect.** EN: See [Spotify Connect](#spotify-connect) for features, requirements and
+> installation. Please report anything related to Spotify
+> [here](https://github.com/Kboyb/ESPuino/issues), not to the original project or its forum.
+> DE: Dieser Fork ergänzt ESPuino um Spotify Connect. Funktionen, Voraussetzungen und Installation stehen
+> unter [Spotify Connect](#spotify-connect). Probleme mit Spotify bitte
+> [hier](https://github.com/Kboyb/ESPuino/issues) melden, nicht beim Original oder im Forum.
+
 ![build workflow](https://github.com/biologist79/ESPuino/actions/workflows/firmware-builds.yml/badge.svg)
 
 ## Forum
@@ -88,6 +96,54 @@ ESPuino also communicates with the outside world: besides the web interface, it 
 and an FTP server. New audio files can be copied to the microSD card via the web interface or
 FTP — so the microSD card does not need to be removed.
 
+## Spotify Connect
+
+ESPuino can act as a Spotify Connect speaker, based on [cspot](https://github.com/feelfreelinux/cspot).
+Everything else works as in the original ESPuino.
+
+### Features
+
+- **Spotify cards**: assign an album, a playlist or a single song to an RFID tag (playback mode
+  `Spotify album, playlist or song`). ESPuino restarts into Spotify mode and plays it.
+- **ESPuino as speaker in the Spotify app**: a modification card or a button with the action
+  `Toggle Spotify Connect` (143) switches Spotify mode on and off. In this mode ESPuino shows up in the
+  app's device list under its hostname.
+- **Search in the web interface**: look for albums, playlists and songs while assigning a card, take over
+  what is currently playing, or paste a link from open.spotify.com.
+- Buttons, rotary encoder, volume limits and LEDs (track progress) work as usual, the volume is kept in
+  sync with the Spotify app. Two steady green LEDs mean: Spotify mode, no track loaded.
+- A normal music card leaves Spotify mode and plays. Spotify mode is never stored: after power-off or
+  deep sleep ESPuino always starts in normal mode.
+
+### Requirements
+
+- **Spotify Premium** and an internet connection. Music is streamed, nothing is stored on the SD card.
+- An ESP32 with PSRAM and 16 MB flash. Spotify is included in the environments `lolin_d32_pro_sdmmc_pe`,
+  `lolin_d32_pro` and `complete`. The other environments build without it.
+
+### Installation
+
+- There are no ready-to-use firmwares for this fork, the ones linked above don't contain Spotify. Build
+  it yourself as described in [Getting started (for developers)](#getting-started-for-developers), but
+  clone this repository: `git clone https://github.com/Kboyb/ESPuino.git`
+- Git has to be installed: the first build downloads the cspot sources from GitHub and patches them,
+  which takes a few minutes longer.
+- Select the environment of your board and run `Upload`. Existing settings and cards are kept.
+
+### First login
+
+1. Assign the modification `Toggle Spotify Connect` to a card in the web interface and put it on the
+   reader. ESPuino restarts into Spotify mode.
+2. Open the Spotify app on a phone in the same WiFi and select ESPuino in the device list. The login is
+   stored on the ESPuino, so later on Spotify cards work without the phone.
+
+### Limitations
+
+- cspot is not an official Spotify client. If Spotify changes something on its side, playback or search can stop
+  working until this fork is updated.
+- Some of Spotify's own playlists (e.g. "Discover Weekly") can't be loaded from a card.
+- Spotify and Bluetooth can't be used at the same time.
+
 ## Hardware setup
 
 You could start on a breadboard with jumper wires. However, the simplier way is to kickstart right away
@@ -131,7 +187,7 @@ While headphone's plugged in, speaker is automatically disabled.
   keep overwriting each other's installation. Apart from that, PlatformIO's
   [documentation](https://docs.platformio.org/en/latest/integration/ide/pioide.html) applies.
 - Install [Git](https://git-scm.com/downloads) and make a copy ("clone") of my repository to your local
-  computer using `git clone https://github.com/biologist79/ESPuino.git`. Using Git you can keep your
+  computer using `git clone https://github.com/Kboyb/ESPuino.git`. Using Git you can keep your
   local repository easily up to date without doing copy'n'paste. To keep it up to date run `git pull
   origin master`. Further infos
   [here](https://stackoverflow.com/questions/1443210/updating-a-local-repository-with-changes-from-a-github-repository)
@@ -328,6 +384,7 @@ It's not just simply playing music; different playback modes are supported:
 | `All tracks of a directory + subdirectories (sorted, recursive)` | Same as All tracks of a random subdirectory (sorted) but with subdirectories |
 | `Webradio` | always only one "track": plays a webstream |
 | `List (files from SD and/or webstreams) from local .m3u-File` | Can be one or more files / webradio stations with local .m3u as sourcefile |
+| `Spotify album, playlist or song` | Restarts into Spotify mode and plays it, see [Spotify Connect](#spotify-connect) |
 
 ### Modification RFID tags
 
@@ -350,6 +407,7 @@ modification:
 | Toggle WiFi (enable/disable) | Enables / disables WiFi. Please note: disabling WiFi while webstream is active will stop a running webstream instantly! |
 | Toggle Bluetooth sink (enable/disable) | Restarts ESPuino immediately. In this mode you can stream to your ESPuino via BT whereas webstream / SD is not available. Hint: if you lost this modification card you can 'escape' this mode with an RFID tag that's unknown to ESPuino. |
 | Toggle Bluetooth source (enable/disable) | Restarts ESPuino immediately. In this mode your ESPuino streams its playback (SD or webstream) via BT to an external device like a headset or speaker. Hint: if you lost this modification card you can 'escape' this mode with an RFID tag that's unknown to ESPuino.|
+| Toggle Spotify Connect (enable/disable) | Restarts ESPuino immediately. In this mode ESPuino is a speaker for the Spotify app, see [Spotify Connect](#spotify-connect). Hint: a music card or an unknown RFID tag leaves this mode, too. |
 | Toggle through the different modes | Normal => BT-Sink => BT-Source => Normal |
 | Speech output of IP-address or current time | Speech output of IP address or current time |
 | Toggle Ambient Light | Enables / disables ambient light |

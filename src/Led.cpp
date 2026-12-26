@@ -11,6 +11,7 @@
 #include "Mqtt.h"
 #include "Port.h"
 #include "Queues.h"
+#include "Spotify.h"
 #include "System.h"
 #include "Wlan.h"
 
@@ -59,6 +60,33 @@ static constexpr bool Led_PreferSpi = false;
 
 TaskHandle_t Led_TaskHandle;
 static void Led_Task(void *parameter);
+
+// Led_Task is never suspended or deleted from outside while it runs: if that hits it in the middle of a
+// refresh or while it holds a lock (NVS, log, SPI bus), the next user of that resource blocks forever.
+// When the box went to sleep this way, it hung in Led_Exit() instead: dark (or frozen LEDs), not asleep,
+// not reacting to any button until it was reset. Instead the task is asked to park itself at the start of
+// its loop, where it holds nothing, and confirms that via Led_TaskParked.
+enum class LedTaskRequest : uint8_t {
+	Run,
+	Pause,
+	Stop
+};
+static std::atomic<LedTaskRequest> Led_TaskRequest {LedTaskRequest::Run};
+static std::atomic<bool> Led_TaskParked {false};
+static constexpr uint32_t Led_ParkTimeoutMs = 300; // one loop pass takes at most ~20 ms plus a refresh
+
+// Asks Led_Task to park and waits for it. Returns false if it didn't park in time.
+static bool Led_ParkTask(LedTaskRequest request) {
+	Led_TaskRequest = request;
+	const uint32_t start = millis();
+	while (!Led_TaskParked) {
+		if ((millis() - start) >= Led_ParkTimeoutMs) {
+			return false;
+		}
+		vTaskDelay(pdMS_TO_TICKS(5));
+	}
+	return true;
+}
 static uint8_t Led_Address(uint8_t number);
 
 // animation-functions prototypes
@@ -213,7 +241,14 @@ void Led_Exit(void) {
 #ifdef NEOPIXEL_ENABLE
 	Log_Println("shutdown LED..", LOGLEVEL_NOTICE);
 	if (Led_TaskHandle) {
-		vTaskDelete(Led_TaskHandle);
+		if (Led_ParkTask(LedTaskRequest::Stop)) {
+			// parked: it holds nothing and sits in vTaskDelay(), so deleting it is safe now
+			vTaskDelete(Led_TaskHandle);
+		} else {
+			// Don't delete it at an unknown point. It is the lowest-priority task and the LEDs go dark
+			// with the peripheral power anyway; a task left running is harmless before deep-sleep/restart.
+			Log_Println("LED task didn't stop in time", LOGLEVEL_ERROR);
+		}
 		Led_TaskHandle = NULL;
 	}
 	// Turn off LEDs in order to avoid LEDs still glowing when ESP32 is in deepsleep
@@ -405,6 +440,16 @@ CRGB::HTMLColorCode Led_GetIdleColor() {
 	return idleColor;
 }
 
+// Position in the track for the progress animation: in Spotify mode from the Spotify player (the SD/stream
+// player resets gPlayProperties.currentRelPos there), otherwise from the audio player
+static double Led_TrackRelPos() {
+	double percent;
+	if (Spotify_GetTrackProgress(percent)) {
+		return percent;
+	}
+	return gPlayProperties.currentRelPos;
+}
+
 void Led_DrawIdleDots(CRGBSet &leds, uint8_t offset, CRGB::HTMLColorCode color) {
 	const uint8_t Led_IdleDotDistance = gLedSettings.numIndicatorLeds / gLedSettings.numIdleDots;
 	for (uint8_t i = 0; i < gLedSettings.numIdleDots; i++) {
@@ -445,6 +490,19 @@ static void Led_Task(void *parameter) {
 	uint8_t ledSettingsChanged;
 
 	for (;;) {
+		// pause (upload) or stop (shutdown) requested: park here, where no lock or transfer is held
+		if (Led_TaskRequest != LedTaskRequest::Run) {
+			Led_Strip.clear(true);
+			Led_TaskParked = true;
+			while (Led_TaskRequest != LedTaskRequest::Run) {
+				vTaskDelay(pdMS_TO_TICKS(20));
+			}
+			Led_TaskParked = false;
+			// redraw the current state
+			activeAnimation = LedAnimationType::NoNewAnimation;
+			animationActive = false;
+			animationTimer = 0;
+		}
 
 		if (xQueueReceive(gLedQueue, &ledSettingsChanged, 0) == pdPASS) {
 			// load led settings from NVS
@@ -498,6 +556,8 @@ static void Led_Task(void *parameter) {
 			nextAnimation = LedAnimationType::Rewind;
 		} else if (LED_INDICATOR_IS_SET(LedIndicatorType::PlaylistProgress)) {
 			nextAnimation = LedAnimationType::Playlist;
+		} else if (double spotifyPos; Spotify_GetTrackProgress(spotifyPos)) { // Spotify mode with a track: like a local file
+			nextAnimation = Spotify_IsPlaying() ? LedAnimationType::Progress : LedAnimationType::Pause;
 		} else if (gPlayProperties.currentSpeechActive) {
 			nextAnimation = LedAnimationType::Speech;
 		} else if (gPlayProperties.playlistFinished) {
@@ -968,6 +1028,12 @@ AnimationReturnType Animation_Idle(const bool startNewAnimation, CRGBSet &leds) 
 		CRGB::HTMLColorCode idleColor = Led_GetIdleColor();
 		leds = CRGB::Black;
 		Led_DrawIdleDots(leds, ledIndex, idleColor);
+		if (OPMODE_SPOTIFY == System_GetOperationMode()) {
+			// Spotify mode without a track: the first two LEDs steady green on top of the usual idle animation
+			for (uint8_t led = 0; led < 2 && led < leds.size(); led++) {
+				leds[Led_Address(led)] = CRGB::Green;
+			}
+		}
 		if (OPMODE_BLUETOOTH_SOURCE == System_GetOperationMode()) {
 			// animate a bit faster in BT-Source to distinguish between the bluetooth modes
 			animationDelay = 30 * 10;
@@ -1074,8 +1140,9 @@ AnimationReturnType Animation_Progress(const bool startNewAnimation, CRGBSet &le
 	const bool previewActive = AudioPlayer_IsSeekPreviewActive();
 	const uint8_t previewTarget = AudioPlayer_GetSeekPreviewTargetPercent();
 
-	if (gPlayProperties.currentRelPos != lastPos || previewActive != lastPreviewActive || (previewActive && (previewTarget != lastPreviewTarget)) || startNewAnimation) {
-		lastPos = gPlayProperties.currentRelPos;
+	const double relPos = Led_TrackRelPos();
+	if (relPos != lastPos || previewActive != lastPreviewActive || (previewActive && (previewTarget != lastPreviewTarget)) || startNewAnimation) {
+		lastPos = relPos;
 		lastPreviewActive = previewActive;
 		lastPreviewTarget = previewTarget;
 		leds = CRGB::Black;
@@ -1085,10 +1152,10 @@ AnimationReturnType Animation_Progress(const bool startNewAnimation, CRGBSet &le
 				// unambiguous "preview active" signal, at the cost of not showing the target itself.
 				leds[0] = CRGB::Blue;
 			} else {
-				leds[0].setHue((uint8_t) (85 - ((double) 90 / 100) * gPlayProperties.currentRelPos));
+				leds[0].setHue((uint8_t) (85 - ((double) 90 / 100) * relPos));
 			}
 		} else {
-			const uint32_t ledValue = std::clamp<uint32_t>(map(gPlayProperties.currentRelPos, 0, 98, 0, leds.size() * gLedSettings.dimmableStates), 0, leds.size() * gLedSettings.dimmableStates);
+			const uint32_t ledValue = std::clamp<uint32_t>(map(relPos, 0, 98, 0, leds.size() * gLedSettings.dimmableStates), 0, leds.size() * gLedSettings.dimmableStates);
 			const uint8_t fullLeds = ledValue / gLedSettings.dimmableStates;
 			const uint8_t lastLed = ledValue % gLedSettings.dimmableStates;
 			for (uint8_t led = 0; led < fullLeds; led++) {
@@ -1398,16 +1465,19 @@ AnimationReturnType Animation_BatteryMeasurement(const bool startNewAnimation, C
 void Led_TaskPause(void) {
 #ifdef NEOPIXEL_ENABLE
 	if (Led_TaskHandle != NULL) {
-		vTaskSuspend(Led_TaskHandle);
-		Led_Strip.clear(true);
+		// Led_ShowOtaProgress() draws into the strip from the uploading task, so wait until Led_Task is out of the way
+		if (!Led_ParkTask(LedTaskRequest::Pause)) {
+			Log_Println("LED task didn't pause in time", LOGLEVEL_ERROR);
+		}
 	}
 #endif
 }
 
 void Led_TaskResume(void) {
 #ifdef NEOPIXEL_ENABLE
-	if (Led_TaskHandle != NULL) {
-		vTaskResume(Led_TaskHandle);
+	// only a pause is resumed, never a stop: a transfer ending during the shutdown must not wake the task again
+	if (Led_TaskHandle != NULL && Led_TaskRequest == LedTaskRequest::Pause) {
+		Led_TaskRequest = LedTaskRequest::Run;
 	}
 #endif
 }
